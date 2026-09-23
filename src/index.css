@@ -1,0 +1,132 @@
+/* Audio archive case — cool paper, navy ink, cobalt controls, amber warnings, teal completion.
+   Fonts: Archivo + Source Serif bundled locally (no font-service dependency).
+   @font-face uses local() sources only, so the app never fetches from a font CDN. */
+
+@font-face {
+  font-family: "Archivo";
+  src: local("Archivo"), local("Archivo-Regular"), local("Arial"), local("Helvetica");
+  font-weight: 400 800;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Source Serif";
+  src: local("Source Serif 4"), local("Source Serif"), local("Georgia"), local("Times New Roman");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+:root {
+  --paper: #eef1f4;
+  --paper-card: #f7f9fb;
+  --ink: #16233d;
+  --ink-soft: #43506b;
+  --cobalt: #1f4bff;
+  --cobalt-dark: #1533b3;
+  --amber: #b45309;
+  --amber-bg: #fef3c7;
+  --teal: #0f766e;
+  --teal-bg: #ccfbf1;
+  --line: #c9d3e0;
+  --radius: 12px;
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: "Archivo", system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.55;
+}
+
+h1, h2, h3 { font-family: "Source Serif", Georgia, serif; color: var(--ink); margin: 0 0 0.5rem; }
+
+#root { min-height: 100svh; }
+
+.shell { max-width: 960px; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+
+.topbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+  border-bottom: 2px solid var(--ink); padding-bottom: 0.75rem; margin-bottom: 1.5rem;
+}
+.brand { display: flex; align-items: center; gap: 0.75rem; }
+.brand-mark {
+  width: 44px; height: 44px; border-radius: 10px; background: var(--ink); color: var(--paper);
+  display: grid; place-items: center; font-weight: 800; font-size: 1.3rem; flex: none;
+}
+.brand small { display: block; color: var(--ink-soft); font-family: "Archivo", sans-serif; }
+
+.layout { display: grid; grid-template-columns: 120px 1fr; gap: 1.5rem; align-items: start; }
+@media (max-width: 720px) { .layout { grid-template-columns: 1fr; } .spine { flex-direction: row; } }
+
+/* Vertical archive spine — the memorable progress element */
+.spine { display: flex; flex-direction: column; gap: 0; position: sticky; top: 1rem; }
+.spine-step {
+  display: flex; gap: 0.6rem; align-items: flex-start; border: 0; background: none;
+  font: inherit; color: var(--ink-soft); text-align: left; cursor: pointer; padding: 0.35rem 0;
+}
+.spine-step .dot {
+  width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--ink-soft);
+  display: grid; place-items: center; font-size: 0.7rem; flex: none; background: var(--paper-card); margin-top: 2px;
+}
+.spine-step .rail { width: 2px; flex: 1; background: var(--line); margin-left: 10px; min-height: 18px; }
+.spine-step[data-active="true"] { color: var(--ink); font-weight: 700; }
+.spine-step[data-active="true"] .dot { border-color: var(--cobalt); background: var(--cobalt); color: #fff; }
+.spine-step[data-done="true"] .dot { border-color: var(--teal); background: var(--teal); color: #fff; }
+.spine-step:focus-visible { outline: 3px solid var(--cobalt); outline-offset: 2px; border-radius: 6px; }
+
+.card {
+  background: var(--paper-card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 1.25rem; margin-bottom: 1rem; box-shadow: 0 1px 0 rgba(22, 35, 61, 0.06);
+}
+.card h2 { font-size: 1.35rem; }
+
+label.field { display: block; font-weight: 600; margin: 0.75rem 0 0.25rem; }
+input[type="text"], input[type="file"], select {
+  width: 100%; padding: 0.6rem 0.7rem; border: 1.5px solid var(--ink); border-radius: 8px;
+  font: inherit; background: #fff; color: var(--ink);
+}
+input:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid var(--cobalt); outline-offset: 2px; }
+
+.row { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin-top: 0.8rem; }
+
+button.btn {
+  font: inherit; font-weight: 700; border-radius: 8px; padding: 0.6rem 1rem; cursor: pointer;
+  border: 2px solid var(--cobalt); background: var(--cobalt); color: #fff;
+}
+button.btn:hover { background: var(--cobalt-dark); border-color: var(--cobalt-dark); }
+button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+button.ghost { background: transparent; color: var(--cobalt); }
+button.ghost:hover { background: rgba(31, 75, 255, 0.08); }
+button.danger { border-color: #991b1b; background: #991b1b; }
+
+code.inline { background: #e2e8f2; padding: 0.1rem 0.4rem; border-radius: 6px; font-size: 0.9em; overflow-wrap: anywhere; }
+
+.notice { border-radius: 8px; padding: 0.7rem 0.9rem; margin-top: 0.8rem; font-size: 0.95rem; }
+.notice.privacy { background: #e4e9f2; border: 1px solid var(--line); }
+.notice.warn { background: var(--amber-bg); border: 1px solid var(--amber); color: #451a03; }
+.notice.done { background: var(--teal-bg); border: 1px solid var(--teal); color: #042f2e; }
+.notice.error { background: #fee2e2; border: 1px solid #b91c1c; color: #450a0a; }
+
+.progress { height: 10px; background: #dbe3ee; border-radius: 99px; overflow: hidden; margin-top: 0.6rem; }
+.progress > div { height: 100%; background: var(--cobalt); transition: width 0.2s; }
+
+table.report { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-top: 0.6rem; }
+table.report th, table.report td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--line); }
+table.report th { font-family: "Archivo", sans-serif; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-soft); }
+
+.checks { display: grid; gap: 0.35rem; margin-top: 0.6rem; }
+.checks label { display: flex; gap: 0.5rem; align-items: center; font-weight: 500; }
+
+.footer { margin-top: 2rem; font-size: 0.85rem; color: var(--ink-soft); border-top: 1px solid var(--line); padding-top: 0.8rem; }
+.footer a { color: var(--cobalt); }
+
+.tabs { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+.tabs button { flex: 1; padding: 0.6rem; border-radius: 8px; border: 2px solid var(--ink); background: transparent; font: inherit; font-weight: 700; cursor: pointer; color: var(--ink); }
+.tabs button[aria-selected="true"] { background: var(--ink); color: var(--paper); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
