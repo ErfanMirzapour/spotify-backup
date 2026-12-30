@@ -4,7 +4,7 @@ A free, private backup tool for your Spotify library. Export your playlists, lik
 followed artists to a portable ZIP archive — then restore that archive into another account if you ever lose
 access to the original.
 
-**Live as a static site with no server.** Everything runs in your browser: authentication goes straight to
+**[Use Spotify Archive Case for free](https://spotify-backup-app.vercel.app).** Everything runs in your browser: authentication goes straight to
 Spotify, tokens live in session storage, and your files never leave your computer. There is no backend, no
 account, no analytics, and no audio downloading — metadata only.
 
@@ -49,8 +49,9 @@ app (`npm run build`, output `dist/`). Two things to know:
 - Access/refresh tokens in `sessionStorage` only (gone when the tab closes); Client ID in `localStorage`.
 - Exports never contain credentials. Content-Security-Policy allows network calls solely to
   `accounts.spotify.com` and `api.spotify.com`.
-- Restores are additive and idempotent-ish: re-running an import skips already-restored playlists via
-  embedded markers.
+- Restores are additive: re-running an import skips confirmed-complete playlists and resumes an unfinished
+  playlist only if its existing contents match the archive's ordered prefix. If the contents cannot be
+  verified or differ from the archive, the report links the destination for manual review.
 
 ## Limits (v1)
 

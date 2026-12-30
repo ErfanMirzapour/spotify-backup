@@ -8,7 +8,7 @@
 //   any mix of track/album/artist/playlist URIs)
 //   POST /me/playlists
 //   POST /playlists/{id}/items { uris }
-import { apiFetch, apiJson, chunk, fetchAllPages } from "./spotifyApi";
+import { apiFetch, apiJson, chunk, fetchAllPages, toRelativePath, type Paging } from "./spotifyApi";
 import type { SpotifyBackupV1 } from "./backupTypes";
 
 export interface RestoreSelection {
@@ -111,6 +111,67 @@ const PLAYLIST_ADD_BATCH = 100;
 
 function urisQuery(uris: string[]): string {
   return uris.map((u) => encodeURIComponent(u)).join(",");
+}
+
+interface RestoreDestination {
+  id: string;
+  name: string;
+  description?: string | null;
+  owner?: { id: string };
+}
+
+const PENDING = " · Restore pending";
+const COMPLETE = " · Restore complete";
+
+// The November production build used this distinct pending marker.
+function previousPendingMarker(originalId: string): string {
+  return `Restoring from backup · original id ${originalId}`;
+}
+
+function markerState(description: string | null | undefined, originalId: string): "pending" | "complete" | "legacy" | null {
+  const previous = previousPendingMarker(originalId);
+  if (description === previous || description?.startsWith(previous + " · ")) return "pending";
+  const marker = restoreMarker(originalId);
+  if (description === marker) return "legacy";
+  if (!description?.startsWith(marker + " · ")) return null;
+  const state = description.slice(marker.length);
+  if (state === PENDING || state.startsWith(PENDING + " · ")) return "pending";
+  if (state === COMPLETE || state.startsWith(COMPLETE + " · ")) return "complete";
+  return "legacy";
+}
+
+/** Fail closed if contents cannot be read in order or changed during pagination. */
+async function readDestinationUris(id: string, ownerId: string, signal: AbortSignal | undefined, api: Api): Promise<string[]> {
+  const path = `/playlists/${id}`;
+  type Metadata = { owner?: { id: string }; snapshot_id?: string };
+  type Track = { uri?: string; linked_from?: { uri?: string }; type?: string; is_local?: boolean };
+  type Item = { item?: Track | null; track?: Track | null; is_local?: boolean };
+  const before = await api.apiJson<Metadata>(path, { signal });
+  if (before.owner?.id !== ownerId || !before.snapshot_id) throw new Error("Cannot verify destination ownership or snapshot");
+  const uris: string[] = [];
+  let next: string | null = path + "/items?limit=50&additional_types=episode";
+  let total: number | undefined;
+  while (next) {
+    const page: Paging<Item> = await api.apiJson<Paging<Item>>(next, { signal });
+    if (!Array.isArray(page.items) || !Number.isInteger(page.total) || page.offset !== uris.length ||
+        (total !== undefined && total !== page.total)) throw new Error("Incomplete playlist page");
+    total = page.total;
+    for (const entry of page.items) {
+      const track = entry?.item ?? entry?.track;
+      const uri = track?.linked_from?.uri ?? track?.uri;
+      if (entry?.is_local || track?.is_local || !uri?.startsWith("spotify:track:") ||
+          (track?.type && track.type !== "track")) throw new Error("Unsupported or unavailable destination item");
+      uris.push(uri);
+    }
+    if (uris.length > total! || (page.next && !page.items.length)) throw new Error("Invalid playlist pagination");
+    next = page.next ? toRelativePath(page.next) : null;
+    if (next && !next.startsWith(path + "/items?")) throw new Error("Unexpected playlist page");
+  }
+  const after = await api.apiJson<Metadata>(path, { signal });
+  if (uris.length !== total || before.snapshot_id !== after.snapshot_id || after.owner?.id !== ownerId) {
+    throw new Error("Destination changed or could not be read completely");
+  }
+  return uris;
 }
 
 /** Check which URIs are already in the library (boolean array, input order). */
@@ -268,50 +329,135 @@ export async function restoreBackup(
   // --- Playlists: detect already-restored, recreate, add in batches of 100 ---
   if (selection.playlists && backup.playlists.length > 0) {
     onProgress({ stage: "Listing your playlists to detect prior restores", done: 0, total: 1 });
-    const existing = await api.fetchAllPages<{ id: string; name: string; description?: string | null }>(
-      "/me/playlists?limit=50",
-      { signal },
-    );
+    const existing = await api.fetchAllPages<RestoreDestination>("/me/playlists?limit=50", { signal });
     const existingNames = new Set(existing.map((p) => p.name));
-    const alreadyRestoredIds = new Set(
-      existing.flatMap((p) => {
-        const m = (p.description ?? "").match(/original id (\S+)/);
-        return m ? [m[1]] : [];
-      }),
-    );
     let pi = 0;
     for (const p of backup.playlists) {
       check();
       pi++;
       onProgress({ stage: `Restoring playlist ${pi}/${backup.playlists.length}: ${p.name}`, done: pi, total: backup.playlists.length });
-      if (alreadyRestoredIds.has(p.id)) {
-        restored.playlistsSkippedExisting += 1;
-        skipped.push({ category: "playlist", uri: p.uri, name: p.name, reason: "Already restored (marker found) — skipped" });
-        continue;
-      }
-      const name = resolveRestoreName(p.name, existingNames, stamp);
-      const created = await api.apiJson<{ id: string }>(`/me/playlists`, {
-        method: "POST",
-        body: {
-          name,
-          description: `${restoreMarker(p.id)} · Restored ${stamp}${p.description ? ` · Original: ${p.description.slice(0, 200)}` : ""}`.slice(0, 300),
-          public: false,
-          collaborative: false,
-        },
-        signal,
-      });
-      existingNames.add(name);
-      restored.playlistsCreated += 1;
       const { uris, skipped: trackSkips } = eligiblePlaylistUris(backup, p.id);
       skipped.push(...trackSkips);
-      for (const batch of chunk(uris, PLAYLIST_ADD_BATCH)) {
-        check();
-        const res = await api.apiFetch(`/playlists/${created.id}/items`, { method: "POST", body: { uris: batch }, signal });
-        if (!res.ok) {
-          skipped.push({ category: "playlist-track-batch", playlist: name, uri: null, name: `${batch.length} tracks`, reason: `Add batch failed (${res.status}) — retry this playlist manually` });
+      const matches = existing.filter((candidate) => markerState(candidate.description, p.id) !== null);
+      const manual = (destination: RestoreDestination, reason: string) => {
+        skipped.push({
+          category: "playlist",
+          playlist: destination.name,
+          uri: `https://open.spotify.com/playlist/${destination.id}`,
+          name: p.name,
+          reason: `${reason} — review destination manually; no further tracks added`,
+        });
+      };
+
+      let destination: RestoreDestination;
+      let offset = 0;
+      if (matches.length) {
+        destination = matches[0];
+        if (matches.length !== 1 || destination.owner?.id !== me.id) {
+          for (const match of matches) manual(match, "Ambiguous or unowned restore marker");
           continue;
         }
-        restored.playlistTracksAdded += batch.length;
+        const state = markerState(destination.description, p.id);
+        if (state === "complete") {
+          restored.playlistsSkippedExisting++;
+          skipped.push({ category: "playlist", uri: p.uri, name: p.name, reason: "Already restored (complete marker) — skipped" });
+          continue;
+        }
+        try {
+          const current = await readDestinationUris(destination.id, me.id, signal, api);
+          check();
+          if (current.length > uris.length || current.some((uri, index) => uri !== uris[index])) {
+            manual(destination, "Existing tracks do not match the ordered backup prefix");
+            continue;
+          }
+          offset = current.length;
+          if (offset === uris.length && state === "legacy") {
+            restored.playlistsSkippedExisting++;
+            skipped.push({ category: "playlist", uri: p.uri, name: p.name, reason: "Already restored (verified ordered contents) — skipped" });
+            continue;
+          }
+          if (offset === uris.length && state === "pending") restored.playlistsSkippedExisting++;
+          if (p.itemsTruncated && offset < uris.length) {
+            manual(destination, "Backup playlist is incomplete");
+            continue;
+          }
+        } catch (e) {
+          check();
+          manual(destination, `Could not verify existing tracks: ${e instanceof Error ? e.message : String(e)}`);
+          continue;
+        }
+      } else {
+        const name = resolveRestoreName(p.name, existingNames, stamp);
+        const description = `${restoreMarker(p.id)}${PENDING} · Restored ${stamp}${p.description ? ` · Original: ${p.description.slice(0, 200)}` : ""}`.slice(0, 300);
+        const created = await api.apiJson<{ id: string }>("/me/playlists", {
+          method: "POST",
+          body: { name, description, public: false, collaborative: false },
+          // A lost response may conceal a successful create. Never blindly repeat it.
+          maxRetries: 0,
+          signal,
+        });
+        destination = { id: created.id, name, description, owner: { id: me.id } };
+        existing.push(destination);
+        existingNames.add(name);
+        restored.playlistsCreated++;
+      }
+
+      let failed = false;
+      for (const batch of chunk(uris.slice(offset), PLAYLIST_ADD_BATCH)) {
+        check();
+        try {
+          const res = await api.apiFetch(`/playlists/${destination.id}/items`, {
+            method: "POST", body: { uris: batch }, signal,
+            // Appends aren't idempotent. Verify the destination on the next restore instead.
+            maxRetries: 0,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          restored.playlistTracksAdded += batch.length;
+          offset += batch.length;
+        } catch (e) {
+          check();
+          skipped.push({
+            category: "playlist-track-batch", playlist: destination.name,
+            uri: `https://open.spotify.com/playlist/${destination.id}`,
+            name: `${uris.length - offset} tracks not confirmed`,
+            reason: `Add failed (${e instanceof Error ? e.message : String(e)}) — stopped; retry restore to verify and resume`,
+          });
+          failed = true;
+          break;
+        }
+      }
+      if (failed) continue;
+      if (p.itemsTruncated) {
+        skipped.push({
+          category: "playlist", playlist: destination.name, uri: `https://open.spotify.com/playlist/${destination.id}`,
+          name: p.name, reason: "Backup playlist is incomplete — completion marker not set",
+        });
+        continue;
+      }
+
+      // Preserve the original description; change only the marker's state.
+      const description = destination.description ?? restoreMarker(p.id);
+      const marker = restoreMarker(p.id);
+      const previous = previousPendingMarker(p.id);
+      const priorFormat = description === previous || description.startsWith(previous + " · ");
+      const suffix = description.slice(priorFormat ? previous.length : marker.length);
+      const detail = priorFormat && !suffix
+        ? ` · Restored ${stamp}${p.description ? ` · Original: ${p.description.slice(0, 200)}` : ""}`
+        : suffix.startsWith(PENDING) ? suffix.slice(PENDING.length) : suffix;
+      const completedDescription = (marker + COMPLETE + detail).slice(0, 300);
+      try {
+        check();
+        const response = await api.apiFetch(`/playlists/${destination.id}`, {
+          method: "PUT", body: { description: completedDescription }, signal,
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        destination.description = completedDescription;
+      } catch {
+        check();
+        skipped.push({
+          category: "playlist", playlist: destination.name, uri: `https://open.spotify.com/playlist/${destination.id}`,
+          name: p.name, reason: "Tracks added but completion marker not confirmed — retry restore to verify",
+        });
       }
     }
   }

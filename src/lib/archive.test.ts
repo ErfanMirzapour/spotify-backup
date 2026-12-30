@@ -42,4 +42,12 @@ describe("archive end-to-end (mocked backup → zip → import → validated)", 
     const wrong = await new JSZip().file("backup.json", JSON.stringify({ version: 99 })).generateAsync({ type: "blob" });
     await expect(parseArchive(new File([wrong], "x.zip"))).rejects.toThrow(/validation failed/);
   });
+
+  it("rejects malformed records before offering a restore", async () => {
+    const { default: JSZip } = await import("jszip");
+    const backup = emptyBackup({ id: "u1", displayName: null, country: null, product: null });
+    const malformed = { ...backup, likedSongs: [null] };
+    const blob = await new JSZip().file("backup.json", JSON.stringify(malformed)).generateAsync({ type: "blob" });
+    await expect(parseArchive(blob)).rejects.toThrow("backup.json.likedSongs[0] must be an object");
+  });
 });

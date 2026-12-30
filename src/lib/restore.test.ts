@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { emptyBackup } from "./backupTypes";
 import { eligiblePlaylistUris, resolveRestoreName, restoreBackup, reportToCsv } from "./restore";
-import { apiFetch, apiJson, fetchAllPages } from "./spotifyApi";
+import { apiFetch, apiJson, fetchAllPages, type ApiOptions } from "./spotifyApi";
 
 const src = { id: "src1", displayName: "Src", country: null, product: null };
 
@@ -78,9 +78,11 @@ describe("restoreBackup (Feb 2026 endpoints)", () => {
         }
         if (path === "/playlists/newpl1/items") {
           expect(opts?.method).toBe("POST");
-          postedBatches.push((opts?.body as { uris: string[] }).uris);
+          if (!opts) throw new Error("Missing add options");
+          postedBatches.push((opts.body as { uris: string[] }).uris);
           return new Response(null, { status: 201 });
         }
+        if (path === "/playlists/newpl1" && opts?.method === "PUT") return new Response(null, { status: 200 });
         throw new Error(`unexpected fetch ${path}`);
       }) as unknown as typeof apiFetch,
       fetchAllPages: (async () => [
@@ -134,12 +136,16 @@ describe("restoreBackup (Feb 2026 endpoints)", () => {
     const api = {
       apiJson: (async (path: string) => {
         if (path === "/me") return { id: "dest1" };
-        if (path.includes("/me/library/contains")) return [false, false];
+        if (path === "/playlists/x") return { owner: { id: "dest1" }, snapshot_id: "s" };
+        if (path.startsWith("/playlists/x/items?")) return {
+          items: [{ item: { uri: "spotify:track:a" } }, { item: { uri: "spotify:track:a" } }],
+          total: 2, offset: 0, next: null,
+        };
         throw new Error(`unexpected ${path}`);
       }) as unknown as typeof apiJson,
       apiFetch: (async () => new Response(null, { status: 200 })) as unknown as typeof apiFetch,
       fetchAllPages: (async () => [
-        { id: "x", name: "Mix", description: "Restored from backup · original id pl1" },
+        { id: "x", name: "Mix", description: "Restored from backup · original id pl1", owner: { id: "dest1" } },
       ]) as unknown as typeof fetchAllPages,
     };
     const report = await restoreBackup(b, { likedSongs: false, savedAlbums: false, followedArtists: false, playlists: true, followedPlaylists: false }, undefined, () => {}, api);
@@ -199,5 +205,187 @@ describe("restoreBackup (Feb 2026 endpoints)", () => {
       notes: [],
     });
     expect(csv).toContain('"A ""quoted"""');
+  });
+});
+
+
+describe("playlist recovery", () => {
+  const selection = { likedSongs: false, savedAlbums: false, followedArtists: false, playlists: true, followedPlaylists: false };
+  function archive() {
+    const b = backupWithPlaylist();
+    const template = b.playlists[0].items[0];
+    b.playlists[0].items = Array.from({ length: 250 }, (_, i) => ({
+      ...template, position: i, uri: `spotify:track:t${i === 100 ? 99 : i}`,
+    }));
+    b.playlists[0].trackCount = 250;
+    return b;
+  }
+
+  function fixture({ failAt = 0, applyBeforeFailure = false, legacy = false, initial = [] as string[],
+    readFails = false, markerFails = false, changedSnapshot = false, previousPending = false, relink = false } = {}) {
+    const b = archive();
+    const expected = eligiblePlaylistUris(b, "pl1").uris;
+    const tracks = [...initial];
+    let description = previousPending ? "Restoring from backup · original id pl1" :
+      legacy ? "Restored from backup · original id pl1 · Restored 2026-01-02" : "";
+    let creates = 0;
+    let writes = 0;
+    let reads = 0;
+    let batchCalls = 0;
+    let metadataReads = 0;
+    let failure = failAt;
+    let failMarker = markerFails;
+    const posts: string[][] = [];
+    const writeRetries: (number | undefined)[] = [];
+    const api = {
+      apiJson: (async (path: string, opts?: ApiOptions) => {
+        if (path === "/me") return { id: "dest1" };
+        if (path === "/me/playlists" && opts?.method === "POST") {
+          creates++;
+          writeRetries.push(opts.maxRetries);
+          description = (opts.body as { description: string }).description;
+          return { id: "dst" };
+        }
+        if (path === "/playlists/dst") {
+          metadataReads++;
+          return { owner: { id: "dest1" }, snapshot_id: changedSnapshot ? String(metadataReads) : String(tracks.length) };
+        }
+        if (path.startsWith("/playlists/dst/items?")) {
+          reads++;
+          if (readFails) throw new Error("forbidden");
+          const offset = Number(new URLSearchParams(path.split("?")[1]).get("offset") ?? 0);
+          const items = tracks.slice(offset, offset + 50).map(uri => ({
+            item: relink ? { uri: "spotify:track:marketReplacement", linked_from: { uri }, type: "track" }
+              : { uri, type: "track" },
+          }));
+          return { items, offset, total: tracks.length,
+            next: offset + items.length < tracks.length ? `https://api.spotify.com/v1/playlists/dst/items?limit=50&offset=${offset + 50}` : null };
+        }
+        throw new Error(path);
+      }) as unknown as typeof apiJson,
+      apiFetch: (async (path: string, opts?: ApiOptions) => {
+        if (path === "/playlists/dst/items") {
+          if (!opts) throw new Error("Missing add options");
+          writeRetries.push(opts.maxRetries);
+          const uris = (opts.body as { uris: string[] }).uris;
+          posts.push(uris);
+          batchCalls++;
+          if (batchCalls === failure) {
+            failure = 0;
+            if (applyBeforeFailure) {
+              tracks.push(...uris);
+              throw new Error("response lost");
+            }
+            return new Response(null, { status: 500 });
+          }
+          tracks.push(...uris);
+          return new Response(null, { status: 201 });
+        }
+        if (path === "/playlists/dst" && opts?.method === "PUT") {
+          writes++;
+          if (failMarker) {
+            failMarker = false;
+            return new Response(null, { status: 500 });
+          }
+          description = (opts.body as { description: string }).description;
+          return new Response(null, { status: 200 });
+        }
+        throw new Error(path);
+      }) as unknown as typeof apiFetch,
+      fetchAllPages: (async () => description ? [{ id: "dst", name: "Mix", description, owner: { id: "dest1" } }] : []) as unknown as typeof fetchAllPages,
+    };
+    return {
+      expected, tracks, posts, writeRetries, run: () => restoreBackup(b, selection, undefined, () => {}, api),
+      get marker() { return description; }, get creates() { return creates; }, get writes() { return writes; }, get reads() { return reads; },
+    };
+  }
+
+  it("stops after the second batch fails and resumes only the missing suffix, including duplicates", async () => {
+    const f = fixture({ failAt: 2 });
+    const first = await f.run();
+    expect(f.posts.map(x => x.length)).toEqual([100, 100]);
+    expect(f.writeRetries).toEqual([0, 0, 0]);
+    expect(first.restored.playlistTracksAdded).toBe(100);
+    expect(f.tracks).toEqual(f.expected.slice(0, 100));
+    expect(f.marker).toContain("Restore pending");
+    expect(first.skipped[0].uri).toBe("https://open.spotify.com/playlist/dst");
+    const retry = await f.run();
+    expect(retry.restored.playlistTracksAdded).toBe(150);
+    expect(f.posts.map(x => x.length)).toEqual([100, 100, 100, 50]);
+    expect(f.tracks).toEqual(f.expected);
+    expect(f.creates).toBe(1);
+    expect(f.marker).toContain("Restore complete");
+    const third = await f.run();
+    expect(third.restored.playlistsSkippedExisting).toBe(1);
+    expect(f.posts).toHaveLength(4);
+  });
+
+  it("does not duplicate a batch when Spotify applied it but the response was lost", async () => {
+    const f = fixture({ failAt: 2, applyBeforeFailure: true });
+    await f.run();
+    expect(f.tracks).toHaveLength(200);
+    const retry = await f.run();
+    expect(retry.restored.playlistTracksAdded).toBe(50);
+    expect(f.posts.map(x => x.length)).toEqual([100, 100, 50]);
+    expect(f.tracks).toEqual(f.expected);
+    expect(f.reads).toBe(4);
+  });
+
+  it("repairs a legacy marker only when existing tracks are an exact ordered prefix", async () => {
+    const f = fixture({ legacy: true, initial: eligiblePlaylistUris(archive(), "pl1").uris.slice(0, 100) });
+    await f.run();
+    expect(f.tracks).toEqual(f.expected);
+    expect(f.creates).toBe(0);
+    expect(f.posts.map(x => x.length)).toEqual([100, 50]);
+  });
+
+  it("resumes a playlist created by the previous deployed pending marker, including relinked tracks", async () => {
+    const f = fixture({ previousPending: true, relink: true, initial: eligiblePlaylistUris(archive(), "pl1").uris.slice(0, 100) });
+    await f.run();
+    expect(f.tracks).toEqual(f.expected);
+    expect(f.creates).toBe(0);
+    expect(f.posts.map(x => x.length)).toEqual([100, 50]);
+    expect(f.marker).toContain("Restore complete");
+    expect(f.marker).toContain("Original: orig");
+    expect((await f.run()).restored.playlistsSkippedExisting).toBe(1);
+  });
+
+  it("leaves a legacy playlist with a middle gap untouched and reports its destination", async () => {
+    const uris = eligiblePlaylistUris(archive(), "pl1").uris;
+    const f = fixture({ legacy: true, initial: [...uris.slice(0, 100), ...uris.slice(200)] });
+    const report = await f.run();
+    expect(f.posts).toHaveLength(0);
+    expect(f.writes).toBe(0);
+    expect(f.tracks).toHaveLength(150);
+    expect(report.skipped[0].reason).toContain("review destination manually");
+    expect(report.skipped[0].uri).toBe("https://open.spotify.com/playlist/dst");
+  });
+
+  it("does not append when reading the destination fails", async () => {
+    const f = fixture({ legacy: true, readFails: true });
+    const report = await f.run();
+    expect(f.posts).toHaveLength(0);
+    expect(f.writes).toBe(0);
+    expect(report.skipped[0].reason).toContain("Could not verify");
+  });
+
+  it("does not append when the destination changes while reading", async () => {
+    const f = fixture({ legacy: true, changedSnapshot: true });
+    const report = await f.run();
+    expect(f.posts).toHaveLength(0);
+    expect(f.writes).toBe(0);
+    expect(report.skipped[0].reason).toContain("Could not verify");
+  });
+
+  it("retries finalizing the marker without adding tracks again", async () => {
+    const f = fixture({ markerFails: true });
+    const first = await f.run();
+    expect(first.skipped[0].reason).toContain("completion marker not confirmed");
+    expect(f.marker).toContain("Restore pending");
+    const retry = await f.run();
+    expect(retry.restored.playlistTracksAdded).toBe(0);
+    expect(f.tracks).toEqual(f.expected);
+    expect(f.posts).toHaveLength(3);
+    expect(f.marker).toContain("Restore complete");
   });
 });
